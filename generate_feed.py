@@ -212,7 +212,7 @@ def build_item(group, vendors, models, families):
     details = [
         ("Vendor", vendor_name),
         ("Product", product_name),
-        ("Device type", device_type),
+        ("Device type", f"{device_type} ({category})" if device_type else "Unknown"),
         ("Product label", model.get("productLabel")),
         ("Part number", model.get("partNumber")),
         ("Certificate ID", ", ".join(c["cDCertificateId"] for c in group)),
