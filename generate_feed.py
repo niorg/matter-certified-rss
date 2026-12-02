@@ -1,220 +1,174 @@
-import requests
-from bs4 import BeautifulSoup
+"""Generate an RSS feed of newly Matter-certified products.
+
+Data comes from the CSA Distributed Compliance Ledger (DCL), the official
+public registry of Matter certifications, via its REST API. This replaces
+scraping csa-iot.org, which blocks requests from GitHub Actions runners (403).
+"""
+
+import os
+import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import format_datetime
+from html import escape
+from urllib.parse import quote
 
-# Base URL for the products
-BASE_URL = "https://csa-iot.org/csa-iot_products/"
-QUERY_PARAMS = "p_keywords&p_type%5B0%5D=17&p_type%5B1%5D=14&p_type%5B2%5D=1053&p_program_type%5B0%5D=1049&p_certificate&p_family&p_firmware_ver"
-NUM_PAGES = 3
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-def construct_url(page_number):
-    """Construct the URL for the given page."""
-    if page_number == 1:
-        return f"{BASE_URL}?{QUERY_PARAMS}"
-    else:
-        return f"{BASE_URL}page/{page_number}/?{QUERY_PARAMS}"
+DCL_API = "https://on.dcl.csa-iot.org"
+CSA_SEARCH_URL = "https://csa-iot.org/csa-iot_products/?p_keywords={}"
+OUTPUT_FILE = "public/feed.xml"
+MAX_ITEMS = 50
+PAGE_SIZE = 5000
+CERTIFIED_STATUS = 2  # softwareVersionCertificationStatus: 2 = certified, 3 = revoked
 
-def fetch_page_content(url):
-    """Fetch page content using requests."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
+
+def make_session():
+    session = requests.Session()
+    retry = Retry(total=5, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    session.headers["User-Agent"] = "matter-certified-rss"
+    return session
+
+
+def fetch_all(session, path, list_key):
+    """Fetch every record of a paginated DCL list endpoint."""
+    records, next_key = [], None
+    while True:
+        params = {"pagination.limit": PAGE_SIZE}
+        if next_key:
+            params["pagination.key"] = next_key
+        response = session.get(f"{DCL_API}{path}", params=params, timeout=60)
+        response.raise_for_status()
+        data = response.json()
+        records.extend(data.get(list_key) or [])
+        next_key = (data.get("pagination") or {}).get("next_key")
+        if not next_key:
+            return records
+
+
+def format_spec_version(value):
+    """Decode a Matter specification version (e.g. 0x01040200 -> '1.4.2')."""
+    if not value:
+        return "N/A"
+    major, minor, dot = (value >> 24) & 0xFF, (value >> 16) & 0xFF, (value >> 8) & 0xFF
+    return f"{major}.{minor}.{dot}" if dot else f"{major}.{minor}"
+
+
+def parse_date(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def group_certifications(certifications):
+    """Collapse members of the same family certified on the same day into one entry.
+
+    Portfolio/family certifications can add dozens of near-identical variants at
+    once, which would otherwise flood the feed.
+    """
+    groups = {}
+    for cert in certifications:
+        if cert.get("familyId"):
+            key = ("family", cert["vid"], cert["familyId"], cert["date"])
+        else:
+            key = ("single", cert["cDCertificateId"], cert["vid"], cert["pid"])
+        groups.setdefault(key, []).append(cert)
+    # A family's "parent" record is the most representative one, so put it first.
+    for members in groups.values():
+        members.sort(key=lambda c: (c.get("parentChild") != "parent", c["pid"]))
+    return sorted(groups.values(), key=lambda g: g[0]["date"], reverse=True)
+
+
+def build_item(group, vendors, models):
+    lead = group[0]
+    vendor = vendors.get(lead["vid"], {})
+    vendor_name = vendor.get("companyPreferredName") or vendor.get("vendorName") or f"Vendor 0x{lead['vid']:04X}"
+
+    # Not every certified product has model info on the ledger; use the first member that does.
+    model = next((models[(c["vid"], c["pid"])] for c in group if (c["vid"], c["pid"]) in models), {})
+    product_name = model.get("productName") or model.get("productLabel")
+
+    title = f"{vendor_name}: {product_name or 'Matter product'}"
+    if len(group) > 1:
+        extra = len(group) - 1
+        title += f" (+{extra} variant{'s' if extra > 1 else ''})"
+
+    details = [
+        ("Vendor", vendor_name),
+        ("Product", product_name),
+        ("Product label", model.get("productLabel")),
+        ("Part number", model.get("partNumber")),
+        ("Certificate ID", ", ".join(c["cDCertificateId"] for c in group)),
+        ("Certification route", lead.get("certificationRoute")),
+        ("Program type", lead.get("programType")),
+        ("Family ID", lead.get("familyId")),
+        ("Software version", lead.get("softwareVersionString")),
+        ("Transport interface", lead.get("transport")),
+        ("Specification version", format_spec_version(lead.get("specificationVersion"))),
+        ("Vendor ID / Product ID", f"0x{lead['vid']:04X} / 0x{lead['pid']:04X}"),
+        ("Product page", model.get("productUrl")),
+        ("User manual", model.get("userManualUrl")),
+    ]
+    description = "<br>".join(
+        f"{escape(label)}: {escape(str(value))}" for label, value in details if value and value != "-"
+    )
+
+    return {
+        "title": title,
+        "link": CSA_SEARCH_URL.format(quote(lead["cDCertificateId"])),
+        "description": description,
+        "pubDate": format_datetime(parse_date(lead["date"]), usegmt=True),
+        "guid": lead["cDCertificateId"],
     }
-    response = requests.get(url, headers=headers)
-    response.raise_for_status()
-    return response.text
 
-def fetch_certification_details(url):
-    """Fetch the certification date and additional details from the product page."""
-    try:
-        html = fetch_page_content(url)
-        soup = BeautifulSoup(html, "html.parser")
 
-        # Extract the specific paragraph(s) for product description
-        product_description_section = soup.find_all("p")
-        description = ""
-        started = False
-        if product_description_section:
-            for p in product_description_section:
-                text = p.get_text(strip=True)
-                # Start adding text after the company name and stop right before 'View All Products'
-                if text.startswith("By "):
-                    started = True
-                
-                if started:
-                    if "View All Products" in text:
-                        break
-                    description += text + " "
-
-        # Find the certification date
-        cert_date = "N/A"
-        cert_date_tag = soup.find(string="Certified Date")
-        if cert_date_tag:
-            cert_date_str = cert_date_tag.find_next().text.strip()
-            if cert_date_str:
-                cert_date = datetime.strptime(cert_date_str, "%m/%d/%Y").replace(
-                    hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc
-                )
-                cert_date = cert_date.strftime('%a, %d %b %Y %H:%M:%S GMT')
-
-        # Fetch certificate ID
-        certificate_id = "N/A"
-        cert_id_tag = soup.find(string="Certificate ID")
-        if cert_id_tag:
-            certificate_id = cert_id_tag.find_next().text.strip()
-
-        # Fetch additional details
-        firmware_version = "N/A"
-        hardware_version = "N/A"
-        transport_interface = "N/A"
-        specification_version = "N/A"
-
-        firmware_version_tag = soup.find(string="Firmware Version")
-        if firmware_version_tag:
-            firmware_version = firmware_version_tag.find_next().text.strip()
-
-        hardware_version_tag = soup.find(string="Hardware Version")
-        if hardware_version_tag:
-            hardware_version = hardware_version_tag.find_next().text.strip()
-
-        transport_interface_tag = soup.find(string="Transport Interface")
-        if transport_interface_tag:
-            transport_interface = transport_interface_tag.find_next().text.strip()
-
-        specification_version_tag = soup.find(string="Specification Version")
-        if specification_version_tag:
-            specification_version = specification_version_tag.find_next().text.strip()
-
-        # Fetch images
-        image_tags = soup.find_all("img")
-        images = [img["src"] for img in image_tags if img.has_attr("src")]
-
-        details = {
-            "full_description": description.strip(),
-            "cert_date": cert_date,
-            "certificate_id": certificate_id,
-            "firmware_version": firmware_version,
-            "hardware_version": hardware_version,
-            "transport_interface": transport_interface,
-            "specification_version": specification_version,
-            "images": images
-        }
-        return details
-
-    except Exception as e:
-        print(f"Error fetching details for {url}: {e}")
-        return {
-            "full_description": "Error fetching description",
-            "cert_date": "N/A",
-            "certificate_id": "N/A",
-            "firmware_version": "N/A",
-            "hardware_version": "N/A",
-            "transport_interface": "N/A",
-            "specification_version": "N/A",
-            "images": []
-        }
-
-def parse_products(html):
-    """Parse product items from the HTML."""
-    soup = BeautifulSoup(html, "html.parser")
-    products = []
-    product_tiles = soup.find_all("article")
-
-    for tile in product_tiles:
-        title_tag = tile.find(["h2", "h3", "h4"])
-        title = title_tag.get_text(strip=True) if title_tag else tile.get_text(strip=True)
-        learn_more_link = tile.find("a", href=True)
-        url = learn_more_link["href"] if learn_more_link else None
-        if url and not url.startswith("http"):
-            url = "https://csa-iot.org" + url  # Ensure URL is absolute
-
-        image_tag = tile.find("img")
-        image_url = image_tag["src"] if image_tag and image_tag.has_attr("src") else None
-
-        # Exclude 'End Products' items
-        if 'End Products' in title:
-            continue
-
-        # Fetch certification date and additional details
-        if url and "csa_product" in url:
-            details = fetch_certification_details(url)
-            if not image_url and details['images']:
-                image_url = details['images'][0]  # Use first additional image if main image is not available
-
-            extended_description = (
-                f"{details['full_description']}<br><br>"
-                f"Firmware Version: {details['firmware_version']}<br>"
-                f"Hardware Version: {details['hardware_version']}<br>"
-                f"Transport Interface: {details['transport_interface']}<br>"
-                f"Specification Version: {details['specification_version']}<br>"
-            )
-
-            products.append({
-                "title": title,
-                "link": url if url else "N/A",
-                "image": image_url,
-                "description": extended_description,
-                "pubDate": details['cert_date'],
-                "certificate_id": details['certificate_id']
-            })
-    return products
-
-def build_rss(products):
-    """Build an RSS XML string from the list of product dictionaries."""
-    ET.register_namespace("media", "http://search.yahoo.com/mrss/")
+def build_rss(items):
     rss = ET.Element("rss", version="2.0")
     channel = ET.SubElement(rss, "channel")
-    ch_title = ET.SubElement(channel, "title")
-    ch_title.text = "CSA-IoT Certified Products Feed"
-    ch_link = ET.SubElement(channel, "link")
-    ch_link.text = f"{BASE_URL}?{QUERY_PARAMS}"
-    ch_description = ET.SubElement(channel, "description")
-    ch_description.text = "An RSS feed of CSA-IoT certified products with images scraped from multiple pages."
-    ch_lastBuildDate = ET.SubElement(channel, "lastBuildDate")
-    ch_lastBuildDate.text = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
+    ET.SubElement(channel, "title").text = "Matter Certified Products Feed"
+    ET.SubElement(channel, "link").text = "https://csa-iot.org/csa-iot_products/"
+    ET.SubElement(channel, "description").text = (
+        "Newly Matter-certified products, from the CSA Distributed Compliance Ledger."
+    )
+    ET.SubElement(channel, "lastBuildDate").text = format_datetime(datetime.now(timezone.utc), usegmt=True)
 
-    for prod in products:
-        item = ET.SubElement(channel, "item")
-        ET.SubElement(item, "title").text = prod["title"]
-        ET.SubElement(item, "link").text = prod["link"]
-        ET.SubElement(item, "description").text = prod["description"]
-        ET.SubElement(item, "pubDate").text = prod["pubDate"]
-        ET.SubElement(item, "guid").text = prod["certificate_id"]
+    for item in items:
+        node = ET.SubElement(channel, "item")
+        ET.SubElement(node, "title").text = item["title"]
+        ET.SubElement(node, "link").text = item["link"]
+        ET.SubElement(node, "description").text = item["description"]
+        ET.SubElement(node, "pubDate").text = item["pubDate"]
+        ET.SubElement(node, "guid", isPermaLink="false").text = item["guid"]
 
-        # Use Media RSS <media:content> for the image
-        if prod["image"]:
-            ET.SubElement(item, "{http://search.yahoo.com/mrss/}content", {
-                "url": prod["image"],
-                "medium": "image",
-                "type": "image/jpeg",
-                "width": "150",
-                "height": "150"
-            })
-
+    ET.indent(rss)
     return ET.tostring(rss, encoding="utf-8", xml_declaration=True)
 
+
 def main():
-    all_products = []
-    for page in range(1, NUM_PAGES + 1):
-        url = construct_url(page)
-        try:
-            html = fetch_page_content(url)
-            products = parse_products(html)
-            all_products.extend(products)
-            if len(all_products) >= 36:
-                all_products = all_products[:36]  # Limit to 36 products
-                break
-        except Exception as e:
-            print(f"Error processing page {page}: {e}")
+    session = make_session()
+    certifications = [
+        c
+        for c in fetch_all(session, "/dcl/compliance/compliance-info", "complianceInfo")
+        if c.get("certificationType") == "matter"
+        and c.get("softwareVersionCertificationStatus") == CERTIFIED_STATUS
+        and c.get("date")
+    ]
+    if not certifications:
+        sys.exit("No certifications returned by the DCL; not publishing an empty feed.")
 
-    if not all_products:
-        print("No products found across pages.")
-        return
+    # The DCL is slow per request (~5s) but fast per record, so bulk-fetch everything.
+    vendors = {v["vendorID"]: v for v in fetch_all(session, "/dcl/vendorinfo/vendors", "vendorInfo")}
+    models = {(m["vid"], m["pid"]): m for m in fetch_all(session, "/dcl/model/models", "model")}
 
-    rss_feed = build_rss(all_products)
-    with open("feed.xml", "wb") as f:
-        f.write(rss_feed)
-    print("RSS feed created successfully: feed.xml")
+    groups = group_certifications(certifications)[:MAX_ITEMS]
+    items = [build_item(group, vendors, models) for group in groups]
+
+    os.makedirs(os.path.dirname(OUTPUT_FILE), exist_ok=True)
+    with open(OUTPUT_FILE, "wb") as f:
+        f.write(build_rss(items))
+    print(f"RSS feed created: {OUTPUT_FILE} ({len(items)} items from {len(certifications)} certifications)")
+
 
 if __name__ == "__main__":
     main()
